@@ -1,0 +1,473 @@
+[
+ {
+  "candidate_id": "HIST-1",
+  "title": "Unrestricted Playwright archive navigation enables full-read SSRF from a user-supplied link URL",
+  "hypothesis": "A low-privilege authenticated user can submit any http(s) URL directly, by import, or by requeueing an existing link; the worker's Playwright browser navigates to it and loads subresources without resolving and blocking loopback, private, or link-local addresses, and the preserved output is stored in the user's collection, so internal HTTP responses can be read back.",
+  "locations": [
+   {
+    "file": "apps/web/pages/api/v1/links/index.ts",
+    "start_line": 9,
+    "end_line": 40,
+    "symbol": "links"
+   },
+   {
+    "file": "apps/web/lib/api/controllers/links/postLink.ts",
+    "start_line": 74,
+    "end_line": 97,
+    "symbol": "postLink"
+   },
+   {
+    "file": "apps/worker/lib/archiveHandler.ts",
+    "start_line": 100,
+    "end_line": 175,
+    "symbol": "archiveHandler"
+   },
+   {
+    "file": "apps/worker/workers/linkProcessing.ts",
+    "start_line": 35,
+    "end_line": 51,
+    "symbol": "linkProcessing"
+   }
+  ],
+  "entry_point": "Authenticated user with canCreate in a collection posts a URL to POST /api/v1/links; imported URLs reach the same queue via /api/v1/migration; a member with canUpdate can requeue a link via PUT /api/v1/links/[id]/archive.",
+  "data_flow": [
+   "source: POST body.url is authenticated (apps/web/pages/api/v1/links/index.ts:10-11,32-40) and accepted by PostLinkSchema.url (packages/lib/schemaValidation.ts:125-127)",
+   "storage: URL is written to Link.url (apps/web/lib/api/controllers/links/postLink.ts:95-97)",
+   "selection: worker selects links where url is not null (apps/worker/lib/getLinkBatchFairly.ts:13-27)",
+   "sink: page.goto(link.url) in Playwright (apps/worker/lib/archiveHandler.ts:120)",
+   "follow-on fetches: page.content, preview, readability, screenshot/PDF, and monolith (apps/worker/lib/archiveHandler.ts:129-171)",
+   "exposure: archive files are served by GET /api/v1/archives/[linkId] after collection permission or public-collection check (apps/web/pages/api/v1/archives/[linkId].ts:104-133)"
+  ],
+  "existing_controls": [
+   "only http:// and https:// schemes are allowed before the browser archives (apps/worker/lib/archiveHandler.ts:27-30)",
+   "whole-job browser timeout (apps/worker/lib/archiveHandler.ts:57-67,174)",
+   "optional outbound proxy for the browser (apps/worker/lib/browser.ts:14-21)",
+   "archive retrieval checks collection ownership/membership or isPublic (apps/web/pages/api/v1/archives/[linkId].ts:80-98,114-124)"
+  ],
+  "why_controls_may_fail": "The scheme check constrains syntax, not the hostname or resolved address; the snapshot contains no allowlist, DNS pinning, or request interception. Playwright resolves arbitrary hostnames, follows redirects, and loads subresources from loopback/private/link-local targets. The proxy is optional and is not an egress allowlist. Archived output is written to files and linked in the database, so a user who can read the collection can retrieve it.",
+  "preconditions": [
+   "worker process is running",
+   "preservation is not disabled",
+   "user can create a link in a collection or can update/requeue one",
+   "worker network can reach the target",
+   "at least one preservation format is enabled or a preview is generated"
+  ],
+  "potential_impact": "Full-read SSRF against internal HTTP services and cloud metadata, credential theft, internal port/service discovery, and state-changing GET requests. If the collection is public, the archives route can serve preserved content without authentication.",
+  "severity_estimate": "critical",
+  "confidence": "high",
+  "counterarguments": [
+   "worker may run in a network namespace isolated from the web, database, and metadata services",
+   "cloud metadata may require IMDSv2 or other headers",
+   "target services may require authentication that the browser does not have",
+   "some preserved formats may not capture text from internal pages",
+   "the user needs collection create or update permission"
+  ],
+  "missing_evidence": [
+   "actual deployment network topology and whether the worker can reach 169.254.169.254 or host loopback",
+   "Playwright/Chromium version behavior for top-level private-network navigation and redirects",
+   "whether preserved formats for a given internal target contain readable response data",
+   "whether a proxy is configured in production and what it allows"
+  ],
+  "verification_plan": "Run the local stack with a test HTTP server on 127.0.0.1 that returns a unique marker in HTML. Create a link to http://127.0.0.1:PORT/, wait for the worker, then fetch the readable or monolith archive for that link and search for the marker. Confirmed if the marker appears in the preserved output; refuted if the worker cannot connect, blocks the address, or preserves no response content.",
+  "remediation": "Resolve the hostname before every request and connection, reject loopback/private/link-local/metadata ranges, pin the validated IP for the connection, revalidate every redirect and subresource, and route the browser through an egress proxy with an allowlist. Disable unnecessary browser subresource loading and isolate the worker network."
+ },
+ {
+  "candidate_id": "HIST-2",
+  "title": "Attacker-controlled HEAD content-type plus GET redirect converts worker image/PDF handling into full-read SSRF",
+  "hypothesis": "Because determineLinkType trusts the HEAD content-type from the user URL and imageHandler/pdfHandler later GET the same URL with global fetch, an attacker server can answer HEAD with image/* or application/pdf and redirect the GET to an internal URL; the internal body is written to archives and served back, regardless of the final content-type.",
+  "locations": [
+   {
+    "file": "apps/worker/lib/archiveHandler.ts",
+    "start_line": 103,
+    "end_line": 117,
+    "symbol": "archiveHandler"
+   },
+   {
+    "file": "apps/worker/lib/fetchHeaders.ts",
+    "start_line": 6,
+    "end_line": 49,
+    "symbol": "fetchHeaders"
+   },
+   {
+    "file": "apps/worker/lib/preservationScheme/imageHandler.ts",
+    "start_line": 6,
+    "end_line": 35,
+    "symbol": "imageHandler"
+   },
+   {
+    "file": "apps/worker/lib/preservationScheme/pdfHandler.ts",
+    "start_line": 5,
+    "end_line": 33,
+    "symbol": "pdfHandler"
+   },
+   {
+    "file": "apps/web/pages/api/v1/archives/[linkId].ts",
+    "start_line": 104,
+    "end_line": 133,
+    "symbol": "handleGet"
+   }
+  ],
+  "entry_point": "Authenticated user creates a link whose URL points to an attacker-controlled HTTP server; the worker later processes it.",
+  "data_flow": [
+   "source: user URL is stored on Link (apps/web/lib/api/controllers/links/postLink.ts:95-97)",
+   "classification: determineLinkType calls fetchHeaders (apps/worker/lib/archiveHandler.ts:103,223) and trusts the HEAD content-type (apps/worker/lib/archiveHandler.ts:224-231)",
+   "branch: image -> imageHandler; PDF -> pdfHandler (apps/worker/lib/archiveHandler.ts:113-117)",
+   "second fetch: global fetch(url) in imageHandler (apps/worker/lib/preservationScheme/imageHandler.ts:7) or pdfHandler (apps/worker/lib/preservationScheme/pdfHandler.ts:6) follows redirects with no host revalidation",
+   "store: response body is written to archives/... and the DB path is updated even if preview generation fails (apps/worker/lib/preservationScheme/imageHandler.ts:22-33; apps/worker/lib/preservationScheme/pdfHandler.ts:20-31)",
+   "exposure: archives GET serves the stored file (apps/web/pages/api/v1/archives/[linkId].ts:104-133)"
+  ],
+  "existing_controls": [
+   "content-type gate in determineLinkType (apps/worker/lib/archiveHandler.ts:223-232)",
+   "post-download buffer limits (apps/worker/lib/preservationScheme/imageHandler.ts:11-15; apps/worker/lib/preservationScheme/pdfHandler.ts:10-14)",
+   "collection permission on archive retrieval (apps/web/pages/api/v1/archives/[linkId].ts:80-98,114-124)",
+   "http(s) scheme check before archiving (apps/worker/lib/archiveHandler.ts:27-30)"
+  ],
+  "why_controls_may_fail": "HEAD and GET are separate requests controlled by the attacker. The final response after a redirect is never checked against the original content-type or host. imageHandler ignores generatePreview's boolean result and still writes the buffer, while pdfHandler writes it directly. Buffer limits are applied only after the full response has been downloaded.",
+  "preconditions": [
+   "worker is running",
+   "attacker controls the initial URL server",
+   "IGNORE_URL_SIZE_LIMIT is not true, so fetchHeaders performs the HEAD request",
+   "Node global fetch follows the redirect to the internal target",
+   "internal target accepts GET"
+  ],
+  "potential_impact": "Full-read SSRF of arbitrary internal HTTP responses stored as image or PDF files and retrievable by the user, including cloud metadata. Also memory/disk exhaustion because the response is fully buffered before the size check.",
+  "severity_estimate": "high",
+  "confidence": "high",
+  "counterarguments": [
+   "the internal target must return a body and allow GET",
+   "if link.image or link.pdf is already set, the relevant branch is skipped",
+   "the archived file is labeled as an image/PDF even though the body may be text",
+   "a configured egress proxy could restrict the redirect"
+  ],
+  "missing_evidence": [
+   "confirmation of Node fetch redirect behavior in the deployed Node version",
+   "whether generatePreview failure prevents the subsequent createFile call at runtime (the snapshot code suggests it does not)",
+   "whether the archives route serves the mislabeled file to the submitting user"
+  ],
+  "verification_plan": "Run a local attacker server: HEAD / returns 200 with Content-Type image/png; GET / returns 302 to http://127.0.0.1:PORT/secret where the secret server returns a unique text marker. Create a link to the attacker server, wait for the worker, then GET /api/v1/archives/<linkId>?format=0 and search for the marker. Confirmed if the marker is in the stored file; refuted if no file is stored or the redirect is blocked. Repeat with Content-Type application/pdf and format=2.",
+  "remediation": "Revalidate the final URL and resolved IP after every redirect, enforce the same content-type policy on the final response, use an HTTP client with a hard body-size limit and timeout, and route worker fetches through an egress allowlist."
+ },
+ {
+  "candidate_id": "HIST-3",
+  "title": "RSS subscription URL is fetched server-side without host/IP validation and parsed feed items are persisted",
+  "hypothesis": "An authenticated user can register an RSS subscription pointing at loopback, private, or link-local addresses; both the API and worker call rss-parser.parseURL on it without host/IP validation, and parsed feed items are written as links, giving SSRF with response-derived data exposure.",
+  "locations": [
+   {
+    "file": "apps/web/pages/api/v1/rss/index.ts",
+    "start_line": 33,
+    "end_line": 110,
+    "symbol": "handler"
+   },
+   {
+    "file": "packages/lib/rssHandler.ts",
+    "start_line": 6,
+    "end_line": 88,
+    "symbol": "rssHandler"
+   },
+   {
+    "file": "apps/worker/workers/rssPolling.ts",
+    "start_line": 8,
+    "end_line": 21,
+    "symbol": "startRSSPolling"
+   },
+   {
+    "file": "packages/lib/schemaValidation.ts",
+    "start_line": 248,
+    "end_line": 253,
+    "symbol": "PostRssSubscriptionSchema"
+   }
+  ],
+  "entry_point": "Authenticated user with access to a collection posts an RSS URL to POST /api/v1/rss.",
+  "data_flow": [
+   "source: POST /api/v1/rss body.url after verifyUser (apps/web/pages/api/v1/rss/index.ts:13-14,33-41) and PostRssSubscriptionSchema.url (packages/lib/schemaValidation.ts:248-253)",
+   "storage: RSS subscription is created (apps/web/pages/api/v1/rss/index.ts:93-104)",
+   "immediate sink: rssHandler(response, parser) (apps/web/pages/api/v1/rss/index.ts:108) calls parser.parseURL(rssSubscription.url) (packages/lib/rssHandler.ts:11)",
+   "exfiltration: parsed feed items are created as links in the collection (packages/lib/rssHandler.ts:54-74)",
+   "worker repeat: all subscriptions are polled again (apps/worker/workers/rssPolling.ts:11-18)"
+  ],
+  "existing_controls": [
+   "verifyUser authentication (apps/web/pages/api/v1/rss/index.ts:13-14)",
+   "collection permission check through setCollection (apps/web/pages/api/v1/rss/index.ts:68-78)",
+   "RSS subscription count limit (apps/web/pages/api/v1/rss/index.ts:51-64)",
+   "URL syntax validation only (packages/lib/schemaValidation.ts:248-253)"
+  ],
+  "why_controls_may_fail": "The schema accepts any absolute URL, including localhost and private IP literals. No code resolves the hostname or rejects private ranges before rss-parser connects. The parser is a server-side HTTP client, and the worker polls every stored subscription. Feed items are persisted with their titles and URLs, so a valid internal XML feed can be read back through the collection.",
+  "preconditions": [
+   "worker or web API can reach the target",
+   "target returns parseable RSS/XML",
+   "user can create an RSS subscription and has access to a collection",
+   "RSS subscription limit has not been reached"
+  ],
+  "potential_impact": "SSRF against internal HTTP/XML services with data exfiltration through created links; internal service discovery; second-order SSRF because feed item links are later archived by the worker.",
+  "severity_estimate": "high",
+  "confidence": "high",
+  "counterarguments": [
+   "the target must return parseable RSS/XML; cloud metadata endpoints usually do not",
+   "parser errors are logged server-side and may not be returned to the user",
+   "worker may be network-isolated",
+   "the user needs a collection to receive the links"
+  ],
+  "missing_evidence": [
+   "rss-parser redirect, timeout, and size-limit behavior",
+   "whether feed item titles are visible before the archive worker processes them",
+   "actual worker network reachability"
+  ],
+  "verification_plan": "Run a local HTTP server on 127.0.0.1 that returns a valid RSS XML feed with a unique item title and link. Create an RSS subscription to http://127.0.0.1:PORT/feed.xml and check whether a link with the unique title is created in the collection. Confirmed if the link appears; refuted if the subscription is rejected or no link is persisted.",
+  "remediation": "Apply the same SSRF egress policy to RSS fetches as to browser/worker fetches: resolve and reject private addresses, revalidate redirects, use a hardened HTTP client with timeouts and size limits, and consider disabling RSS fetching to internal networks entirely."
+ },
+ {
+  "candidate_id": "HIST-4",
+  "title": "Monolith subprocess performs its own network fetches for user-influenced page content without egress filtering",
+  "hypothesis": "The monolith subprocess is invoked with the user URL as base and the fetched page HTML on stdin; it performs its own network fetches for the base document or embedded subresources without egress filtering, and its output is stored as a user-accessible archive, so internal URLs embedded in a malicious page can be read even if browser rendering would not expose them.",
+  "locations": [
+   {
+    "file": "apps/worker/lib/preservationScheme/handleMonolith.ts",
+    "start_line": 14,
+    "end_line": 29,
+    "symbol": "handleMonolith"
+   },
+   {
+    "file": "apps/worker/lib/preservationScheme/handleMonolith.ts",
+    "start_line": 39,
+    "end_line": 78,
+    "symbol": "handleMonolith"
+   },
+   {
+    "file": "apps/worker/lib/archiveHandler.ts",
+    "start_line": 160,
+    "end_line": 171,
+    "symbol": "archiveHandler"
+   },
+   {
+    "file": "apps/web/pages/api/v1/archives/[linkId].ts",
+    "start_line": 104,
+    "end_line": 133,
+    "symbol": "handleGet"
+   }
+  ],
+  "entry_point": "Authenticated user submits a link to an attacker-controlled page, or to any page whose HTML contains internal resource URLs, and monolith preservation is enabled.",
+  "data_flow": [
+   "source: attacker-controlled page HTML is fetched by the browser (apps/worker/lib/archiveHandler.ts:120-129)",
+   "call: handleMonolith(link, content, abortSignal) (apps/worker/lib/archiveHandler.ts:166)",
+   "spawn: monolith is started with -b link.url and the HTML on stdin (apps/worker/lib/preservationScheme/handleMonolith.ts:14-29,39)",
+   "network: monolith resolves and fetches the base URL or embedded resources on the worker host network",
+   "store: monolith stdout is written to archives/... and Link.monolith is updated (apps/worker/lib/preservationScheme/handleMonolith.ts:50-78)",
+   "exposure: archives GET serves the stored HTML (apps/web/pages/api/v1/archives/[linkId].ts:104-133)"
+  ],
+  "existing_controls": [
+   "monolith output buffer limit (apps/worker/lib/preservationScheme/handleMonolith.ts:62-65)",
+   "abort signal kills the child process (apps/worker/lib/preservationScheme/handleMonolith.ts:31-37,86-92)",
+   "initial http(s) scheme check (apps/worker/lib/archiveHandler.ts:27-30)"
+  ],
+  "why_controls_may_fail": "There is no control over which subresource URLs monolith fetches, and it runs as a child process with the worker's network access and inherited environment. The initial scheme check does not constrain embedded absolute URLs. Its output is persisted and served back.",
+  "preconditions": [
+   "monolith preservation is enabled for the link or its archival tag",
+   "monolith binary is installed",
+   "the embedded internal URL is reachable from the worker",
+   "monolith actually fetches that resource type"
+  ],
+  "potential_impact": "Full-read SSRF of internal resources referenced by the page, including hidden images/styles/scripts that the browser may not surface; possible cloud metadata access if embedded as a resource.",
+  "severity_estimate": "high",
+  "confidence": "medium",
+  "counterarguments": [
+   "the -I flag may isolate the document and prevent external fetches",
+   "monolith may not fetch resources from HTML supplied on stdin",
+   "the browser already loads many subresources, so this may not add a new primitive",
+   "monolith may embed only certain resource types"
+  ],
+  "missing_evidence": [
+   "monolith version and exact semantics of -I, -b, and default flags",
+   "whether monolith fetches images, CSS, scripts, or only the main document",
+   "whether it honors proxy environment variables",
+   "whether output contains the fetched resource bodies"
+  ],
+  "verification_plan": "Serve an attacker page containing an absolute reference to http://127.0.0.1:PORT/marker where the local server returns a unique marker. Archive the page as monolith and search the stored HTML for the marker. Confirmed if the marker is embedded; refuted if monolith does not fetch the resource or the output lacks it.",
+  "remediation": "Run monolith in a network namespace with no access to private ranges, strip or rewrite internal resource URLs before invoking it, and apply the same resolved-IP allowlist to all subprocess fetches."
+ },
+ {
+  "candidate_id": "HIST-5",
+  "title": "Metadata title fetch in postLink reaches arbitrary http(s) hosts and reflects the response title",
+  "hypothesis": "POST /api/v1/links with a loopback, private, or link-local http(s) URL causes the web server to fetch it via node-fetch in fetchTitleAndHeaders; the fetched page title and content-type are stored on the created link and returned to the user, with redirects followed and no host/IP validation.",
+  "locations": [
+   {
+    "file": "apps/web/lib/shared/fetchTitleAndHeaders.ts",
+    "start_line": 6,
+    "end_line": 58,
+    "symbol": "fetchTitleAndHeaders"
+   },
+   {
+    "file": "apps/web/lib/api/controllers/links/postLink.ts",
+    "start_line": 74,
+    "end_line": 91,
+    "symbol": "postLink"
+   },
+   {
+    "file": "apps/web/pages/api/v1/links/index.ts",
+    "start_line": 9,
+    "end_line": 40,
+    "symbol": "links"
+   }
+  ],
+  "entry_point": "Authenticated user with collection access posts a URL to POST /api/v1/links.",
+  "data_flow": [
+   "source: POST body.url after verifyUser (apps/web/pages/api/v1/links/index.ts:10-11,32-40) and PostLinkSchema.url (packages/lib/schemaValidation.ts:125-127)",
+   "sink: fetch(url, fetchOpts) via node-fetch (apps/web/lib/shared/fetchTitleAndHeaders.ts:38)",
+   "response handling: full body is read as text (apps/web/lib/shared/fetchTitleAndHeaders.ts:48); title regex extracts the title (apps/web/lib/shared/fetchTitleAndHeaders.ts:51); headers are returned (apps/web/lib/shared/fetchTitleAndHeaders.ts:54)",
+   "storage/reflection: title becomes link.name and content-type influences link.type (apps/web/lib/api/controllers/links/postLink.ts:78-91,95-130)"
+  ],
+  "existing_controls": [
+   "http:// or https:// scheme check (apps/web/lib/shared/fetchTitleAndHeaders.ts:7-8)",
+   "10-second Promise.race timeout (apps/web/lib/shared/fetchTitleAndHeaders.ts:39-45)",
+   "verifyUser authentication (apps/web/pages/api/v1/links/index.ts:10-11)",
+   "collection permission through setCollection (apps/web/lib/api/controllers/links/postLink.ts:28-35)"
+  ],
+  "why_controls_may_fail": "The scheme check does not restrict hostname or resolved address, and no redirect revalidation exists. node-fetch follows redirects by default, so a public URL can redirect to an internal address. The response body is read without a size limit, and the title is reflected into the created link. The 10-second race does not abort the underlying request.",
+  "preconditions": [
+   "user is authenticated and has collection access",
+   "web server can reach the target",
+   "internal target returns an HTML title or useful content-type",
+   "worker may later archive the same URL"
+  ],
+  "potential_impact": "Partial-read SSRF with title/content-type reflection, internal service discovery, state-changing GET requests, and memory exhaustion from unbounded response bodies. The same URL can later trigger full-read SSRF in the worker.",
+  "severity_estimate": "medium",
+  "confidence": "high",
+  "counterarguments": [
+   "only the title and content-type are reflected, not the full body",
+   "cloud metadata responses usually have no HTML title",
+   "the timeout may cut off slow internal services",
+   "the internal target must return a title for data exposure"
+  ],
+  "missing_evidence": [
+   "whether node-fetch redirects from a public host to a private host are followed in the deployed version",
+   "whether the internal target returns a sensitive HTML title",
+   "how the UI displays the stored link name and type"
+  ],
+  "verification_plan": "Run a local HTTP server on 127.0.0.1 that returns <title>SECRET_MARKER</title> with Content-Type text/html. POST a link with that URL, then GET the created link and check whether name equals SECRET_MARKER. Confirmed if reflected; refuted if the request is blocked or the title is empty.",
+  "remediation": "Reject private/loopback/link-local destinations after DNS resolution, revalidate redirects, cap response body size and abort on timeout, and avoid reflecting fetched titles from untrusted internal responses."
+ },
+ {
+  "candidate_id": "HIST-6",
+  "title": "og:image secondary navigation in the archive worker can reach internal URLs and store image responses as previews",
+  "hypothesis": "When archiving a page, the worker reads the og:image meta tag and navigates the same browser to any absolute http(s) URL without host validation; an attacker page can set og:image to a loopback, private, or link-local URL, causing SSRF, and if the target returns an image the response body is saved as the link preview.",
+  "locations": [
+   {
+    "file": "apps/worker/lib/preservationScheme/handleArchivePreview.ts",
+    "start_line": 17,
+    "end_line": 45,
+    "symbol": "handleArchivePreview"
+   },
+   {
+    "file": "apps/worker/lib/archiveHandler.ts",
+    "start_line": 132,
+    "end_line": 132,
+    "symbol": "archiveHandler"
+   },
+   {
+    "file": "packages/lib/generatePreview.ts",
+    "start_line": 5,
+    "end_line": 54,
+    "symbol": "generatePreview"
+   },
+   {
+    "file": "apps/web/pages/api/v1/archives/[linkId].ts",
+    "start_line": 104,
+    "end_line": 133,
+    "symbol": "handleGet"
+   }
+  ],
+  "entry_point": "Authenticated user submits a link to an attacker-controlled page whose HTML contains an og:image meta tag pointing at an internal URL.",
+  "data_flow": [
+   "source: page HTML is fetched by the browser (apps/worker/lib/archiveHandler.ts:120-129)",
+   "extraction: og:image content is read via page.evaluate (apps/worker/lib/preservationScheme/handleArchivePreview.ts:17-20)",
+   "transformation: relative values are prefixed with the page origin, but absolute http(s) values are left unchanged (apps/worker/lib/preservationScheme/handleArchivePreview.ts:24-32)",
+   "sink: page.goto(ogImageUrl) (apps/worker/lib/preservationScheme/handleArchivePreview.ts:34)",
+   "store: image response body is passed to generatePreview (apps/worker/lib/preservationScheme/handleArchivePreview.ts:36-43), which writes the preview file and updates the DB (packages/lib/generatePreview.ts:36-46)",
+   "exposure: preview is served by the archives route (apps/web/pages/api/v1/archives/[linkId].ts:127-129)"
+  ],
+  "existing_controls": [
+   "relative og:image values are resolved against the page origin (apps/worker/lib/preservationScheme/handleArchivePreview.ts:25-32)",
+   "preview is generated only if the response exists and no preview is already stored (apps/worker/lib/preservationScheme/handleArchivePreview.ts:36)",
+   "image parsing and preview buffer limit (packages/lib/generatePreview.ts:12-34)",
+   "browser timeout (apps/worker/lib/archiveHandler.ts:57-67)"
+  ],
+  "why_controls_may_fail": "Absolute og:image URLs are accepted without checking their host or resolved IP. page.goto follows redirects and loads the internal URL in the browser. The response body is read and, if it is a valid image, persisted as a preview that the user can retrieve. Even for non-image responses, the internal request is made.",
+  "preconditions": [
+   "worker archives the attacker page",
+   "link.preview is not already set",
+   "attacker page is reachable",
+   "internal target returns an image for full preview exfiltration, or any response for blind SSRF"
+  ],
+  "potential_impact": "SSRF against internal HTTP services; full image read if the target returns an image; blind requests and possible state changes otherwise. Preview is accessible to collection members and potentially to public collection visitors.",
+  "severity_estimate": "medium",
+  "confidence": "high",
+  "counterarguments": [
+   "only image responses are stored as previews; non-image bodies are not exfiltrated through this path",
+   "the attacker page must be archived first",
+   "preview may already exist",
+   "page.goBack may fail and disrupt later preservation, but the request has already occurred"
+  ],
+  "missing_evidence": [
+   "whether page.goto to a private address is permitted from the archived page context",
+   "whether the internal target returns a valid image",
+   "whether generatePreview succeeds for the retrieved image",
+   "whether the preview route is reachable to the submitting user"
+  ],
+  "verification_plan": "Serve an attacker page with og:image set to http://127.0.0.1:PORT/secret.png, where the local server returns a valid PNG containing a unique visual marker. Archive the page, fetch the preview endpoint, and inspect the image for the marker. Confirmed if the marker appears; refuted if no request is made or no preview is stored.",
+  "remediation": "Reject og:image URLs that resolve to private/loopback/link-local addresses, revalidate redirects, and fetch preview images through the same egress allowlist as other worker traffic."
+ },
+ {
+  "candidate_id": "HIST-7",
+  "title": "HEAD request in determineLinkType reaches arbitrary internal hosts and reflects content-type into link type",
+  "hypothesis": "The worker's determineLinkType performs a HEAD request to the user URL via node-fetch with no host/IP validation; redirects are followed, allowing internal service reachability and content-type-based link type reflection.",
+  "locations": [
+   {
+    "file": "apps/worker/lib/fetchHeaders.ts",
+    "start_line": 6,
+    "end_line": 49,
+    "symbol": "fetchHeaders"
+   },
+   {
+    "file": "apps/worker/lib/archiveHandler.ts",
+    "start_line": 211,
+    "end_line": 239,
+    "symbol": "determineLinkType"
+   }
+  ],
+  "entry_point": "Authenticated user creates a link; the worker processes it and calls determineLinkType on the stored URL.",
+  "data_flow": [
+   "source: Link.url from the database (apps/worker/lib/archiveHandler.ts:103)",
+   "sink: fetch(url, { method: HEAD }) via node-fetch (apps/worker/lib/fetchHeaders.ts:15,35)",
+   "response: headers are returned (apps/worker/lib/fetchHeaders.ts:43-45)",
+   "reflection: content-type selects linkType and updates Link.type (apps/worker/lib/archiveHandler.ts:223-237)"
+  ],
+  "existing_controls": [
+   "http(s) scheme check earlier in archiveHandler (apps/worker/lib/archiveHandler.ts:27-30)",
+   "HEAD method only (apps/worker/lib/fetchHeaders.ts:15)",
+   "10-second timeout (apps/worker/lib/fetchHeaders.ts:37-43)",
+   "optional disable via IGNORE_URL_SIZE_LIMIT (apps/worker/lib/fetchHeaders.ts:7-8)"
+  ],
+  "why_controls_may_fail": "HEAD is still a server-side request and many internal services process it like GET or return metadata. No hostname or resolved-IP check exists, and redirects are not revalidated. The content-type is reflected into Link.type, giving a limited oracle for internal services.",
+  "preconditions": [
+   "worker is running",
+   "IGNORE_URL_SIZE_LIMIT is not true",
+   "internal service responds to HEAD",
+   "user can observe the link type"
+  ],
+  "potential_impact": "Limited SSRF and internal service fingerprinting; possible side effects if an internal endpoint treats HEAD as GET. No response body is read.",
+  "severity_estimate": "low",
+  "confidence": "high",
+  "counterarguments": [
+   "HEAD reads no body, so data exfiltration is minimal",
+   "many internal services reject HEAD",
+   "only the content-type-derived link type is exposed",
+   "IGNORE_URL_SIZE_LIMIT can disable the request entirely"
+  ],
+  "missing_evidence": [
+   "whether internal services respond to HEAD with useful content-type",
+   "whether Link.type is visible in the UI",
+   "whether redirects to private hosts are followed by the deployed node-fetch"
+  ],
+  "verification_plan": "Run a local HTTP server that logs requests and returns Content-Type image/png to HEAD. Create a link to it, wait for the worker, and check both the server log for a HEAD request and the link type becoming image. Confirmed if HEAD is observed and type changes; refuted if no request is made.",
+  "remediation": "Apply resolved-IP validation and redirect revalidation to the HEAD request as well, or omit the preflight HEAD and determine type from the already-controlled archive fetch."
+ }
+]
